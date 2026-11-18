@@ -512,18 +512,44 @@ wait_unplug() {
   done
 }
 
-# "Seated" when a read returns anything other than an all-zero bus.  A Lab
-# error (port gone, Lab hung) is fatal here: otherwise it looks exactly like
-# "not seated" and the poll would wait forever without saying why.
-seated() {
-  local r=$(lab_read)
-  if [[ "$r" == ERROR* ]]; then
+# Look the Lab's port up again by serial number, waiting for the Lab if it has
+# been unplugged.  LAB_PORT must not be trusted across a test: macOS names a
+# usbmodem port after the USB socket, so a Lab replugged into another socket
+# comes back under another name, and its old name can by then belong to the
+# board under test (which has a serial port too, and never answers a read).
+ensure_lab() {
+  local p=$(lab_port)
+  if [[ -z "$p" ]]; then
     echo ""
-    echo "  ❌ Lab: ${r#ERROR }" >&2
-    echo "     Unplug and replug the Lab, then restart this script." >&2
+    echo "  ⚠️  Lab $LAB_SERIAL is not connected.  $(act "PLUG THE LAB BACK IN")"
     chime Basso
-    exit 1
+    while [[ -z "$p" ]]; do sleep 0.5; p=$(lab_port); done
+    echo "      Lab is back on $p."
+    sleep 1   # let it finish starting before the first read
+  elif [[ "$p" != "$LAB_PORT" ]]; then
+    echo "      (Lab is now on $p)"
   fi
+  LAB_PORT="$p"
+}
+
+# "Seated" when a read returns anything other than an all-zero bus.  A Lab
+# error (port gone, Lab hung) must not look like "not seated", or the poll would
+# wait forever without saying why: find the Lab again and retry, and give up
+# only if a Lab that is there still does not answer.
+seated() {
+  local r=$(lab_read) tries=0
+  while [[ "$r" == ERROR* ]]; do
+    if (( ++tries > 3 )); then
+      echo ""
+      echo "  ❌ Lab: ${r#ERROR }" >&2
+      echo "     Unplug and replug the Lab, then restart this script." >&2
+      chime Basso
+      exit 1
+    fi
+    ensure_lab
+    sleep 1
+    r=$(lab_read)
+  done
   [[ "${${(z)r}[2]}" == *[1-9A-Fa-f]* ]]
 }
 
@@ -541,7 +567,9 @@ while true; do
   warned_lab=""
   while true; do
     all=$(scan)
-    out=$(echo "$all" | grep -v "One ROM Lab")
+    # Never take the Lab for a board to program, even while it is starting up
+    # after a replug and might not yet say "One ROM Lab".
+    out=$(echo "$all" | grep -v "One ROM Lab" | grep -v "Serial: ${LAB_SERIAL:-__none__}")
     echo "$out" | grep -q "Serial:" && break
     # A Lab that isn't the tester never gets programmed by this loop, so say
     # so instead of sitting here silently.
@@ -647,6 +675,7 @@ while true; do
   attempt=0
   while true; do
     attempt=$((attempt + 1))
+    ensure_lab
     echo ""
     echo "  $(act "PRESS THE BOARD ONTO THE POGO PINS")  hold it by the edges, not across the pin tails"
     printf "      waiting for the board on the pins... "
