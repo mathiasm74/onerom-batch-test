@@ -417,16 +417,27 @@ EOF
 FW=""
 ERRF="$(mktemp -t onerom-batch-err)"
 trap 'rm -f "$ERRF" "$FW"' EXIT
-if [[ $FLASH -ne 0 ]]; then
+# macOS deletes files in $TMPDIR that go untouched for about three days, so a
+# session left running that long loses the firmware; ensure_fw rebuilds it.
+build_fw() {
   FW="$(mktemp -t onerom-batch-fw.bin)"   # the CLI overwrites it
   echo ""
-  echo "Building firmware once ($BOARD, usb + rgb plugins, $SLOT)..."
+  echo "Building firmware ($BOARD, usb + rgb plugins, $SLOT)..."
   if ! "$ONEROM" -y firmware build --board "$BOARD" --plugin usb --plugin rgb \
          --slot "$SLOT" --output "$FW" 2>&1 | sed -l 's/^/    /'; then
     echo "Firmware build failed." >&2
-    exit 1
+    return 1
   fi
   echo "Firmware: $FW"
+}
+ensure_fw() {
+  [[ -s "$FW" ]] && return 0
+  [[ -n "$FW" ]] && echo "  (firmware file was cleaned up by macOS, rebuilding)"
+  rm -f "$FW"
+  build_fw
+}
+if [[ $FLASH -ne 0 ]]; then
+  build_fw || exit 1
 fi
 
 # ---- Lab back to a normal board ---------------------------------------------
@@ -604,6 +615,12 @@ while true; do
     # Let USB enumeration settle; a board plugged in a moment ago can still
     # fail picoboot reads.
     sleep 2
+    if ! ensure_fw; then
+      echo "  ❌ Could not rebuild the firmware.  $(act "UNPLUG IT")"
+      chime Basso
+      wait_unplug "$serial"
+      continue
+    fi
     # Not piped: the CLI buffers its output when it isn't talking to a
     # terminal, which would hold "DO NOT DISCONNECT" back until it had finished.
     # A connected board drops out of the CLI's device scan for a second or so
